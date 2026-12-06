@@ -1,19 +1,55 @@
-"""CSEN 503 in-memory chat server: WebSocket transport with JSON frames."""
+"""CSEN 503 in-memory chat server: WebSocket transport, pluggable app protocols.
+
+Transport: one WebSocket (over TCP) per user, handled in this file.
+Application layer: each socket speaks one codec from server/protocols
+(JSON or the custom TXT1 text protocol); frames are dicts inside the server.
+The mobile web client in client/ is served from / and live metrics from /dashboard.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import re
+import socket
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
-app = FastAPI(title="CSEN 503 Chat Server")
+from .protocols import CODECS, DEFAULT_PROTOCOL, Codec
+
+CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
+PORT = 8000
+
+
+def lan_address() -> str:
+    """Best guess at this laptop's Wi-Fi IPv4 address (no packet is sent)."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        return probe.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        probe.close()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    address = lan_address()
+    print(f"[i] Phones on the same Wi-Fi open:  http://{address}:{PORT}/")
+    print(f"[i] Live metrics dashboard:         http://{address}:{PORT}/dashboard")
+    yield
+
+
+app = FastAPI(title="CSEN 503 Chat Server", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=CLIENT_DIR), name="static")
 
 MAX_FRAME_BYTES = 16_384
 MAX_TEXT_LENGTH = 2_000
@@ -28,6 +64,7 @@ class Client:
     """One active socket for a username, with serialized writes."""
 
     websocket: WebSocket
+    codec: Codec
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -56,6 +93,18 @@ recent_frames: deque[float] = deque()
 recent_processing_ms: deque[float] = deque(maxlen=1_000)
 
 
+def _new_protocol_metrics() -> dict[str, Any]:
+    return {"frames_received": 0, "frames_sent": 0, "bytes_received": 0,
+            "bytes_sent": 0, "decode_us": deque(maxlen=1_000),
+            "encode_us": deque(maxlen=1_000)}
+
+
+# Per-protocol counters, used for the JSON vs TXT1 comparison in the report.
+protocol_metrics: dict[str, dict[str, Any]] = {
+    name: _new_protocol_metrics() for name in CODECS
+}
+
+
 def valid_label(value: object, limit: int) -> bool:
     return (
         isinstance(value, str)
@@ -74,15 +123,24 @@ def valid_message_id(value: object) -> bool:
 
 
 async def send(client: Client, payload: dict[str, Any]) -> bool:
-    """Send a JSON frame safely; a dead client never breaks other clients."""
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    """Encode a frame in the client's protocol and send it safely.
+
+    A dead client never breaks other clients: send errors are contained here.
+    """
+    started = time.perf_counter()
+    encoded = client.codec.encode(payload)
+    encode_us = (time.perf_counter() - started) * 1_000_000
     try:
         async with client.send_lock:
             await client.websocket.send_text(encoded)
     except Exception:
         return False
-    metrics["frames_sent"] += 1
-    metrics["bytes_sent"] += len(encoded.encode("utf-8"))
+    size = len(encoded.encode("utf-8"))
+    per_protocol = protocol_metrics[client.codec.name]
+    for counters in (metrics, per_protocol):
+        counters["frames_sent"] += 1
+        counters["bytes_sent"] += size
+    per_protocol["encode_us"].append(encode_us)
     return True
 
 
@@ -123,20 +181,26 @@ async def fail(client: Client, reason: str) -> None:
 
 async def handle_frame(username: str, client: Client, raw: str) -> None:
     started = time.perf_counter()
-    metrics["frames_received"] += 1
-    metrics["bytes_received"] += len(raw.encode("utf-8"))
+    size = len(raw.encode("utf-8"))
+    per_protocol = protocol_metrics[client.codec.name]
+    for counters in (metrics, per_protocol):
+        counters["frames_received"] += 1
+        counters["bytes_received"] += size
     recent_frames.append(time.time())
 
-    if len(raw.encode("utf-8")) > MAX_FRAME_BYTES:
+    if size > MAX_FRAME_BYTES:
         await fail(client, "frame exceeds the 16 KB limit")
         return
+    # Application layer: turn the wire text into a dict with the socket's codec.
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        await fail(client, "frame must contain valid JSON")
+        decode_started = time.perf_counter()
+        data = client.codec.decode(raw)
+        per_protocol["decode_us"].append((time.perf_counter() - decode_started) * 1_000_000)
+    except ValueError as error:
+        await fail(client, f"{client.codec.name} frame could not be decoded: {error}")
         return
-    if not isinstance(data, dict) or not isinstance(data.get("type"), str):
-        await fail(client, "frame must be a JSON object with a string type")
+    if not isinstance(data.get("type"), str):
+        await fail(client, "frame must have a string type")
         return
 
     kind = data["type"]
@@ -236,25 +300,56 @@ async def get_stats() -> dict[str, Any]:
         "average_server_processing_ms": round(sum(samples) / len(samples), 3) if samples else 0,
         "uptime_seconds": round(now - started_at, 1),
         "storage": "in-memory; messages clear when the server restarts",
+        "protocols": {name: protocol_summary(name) for name in CODECS},
     }
 
 
-@app.get("/", response_class=HTMLResponse)
-async def index() -> str:
-    return """<!doctype html><html><head><meta charset='utf-8'><title>Chat server</title></head>
-    <body><h1>CSEN 503 chat server</h1><p>Transport server is running.</p>
-    <p>Health: <a href='/health'>/health</a> · Metrics: <a href='/stats'>/stats</a></p>
-    <p>The mobile chat UI is provided by the client layer.</p></body></html>"""
+def protocol_summary(name: str) -> dict[str, Any]:
+    """Counters for one application protocol (JSON vs TXT1 comparison)."""
+    counters = protocol_metrics[name]
+    sent, received = counters["frames_sent"], counters["frames_received"]
+
+    def average(samples: deque[float]) -> float:
+        return round(sum(samples) / len(samples), 2) if samples else 0
+
+    return {
+        "active_connections": sum(1 for c in clients.values() if c.codec.name == name),
+        "frames_received": received,
+        "frames_sent": sent,
+        "bytes_received": counters["bytes_received"],
+        "bytes_sent": counters["bytes_sent"],
+        "avg_bytes_per_frame_received": round(counters["bytes_received"] / received, 1) if received else 0,
+        "avg_bytes_per_frame_sent": round(counters["bytes_sent"] / sent, 1) if sent else 0,
+        "avg_decode_us": average(counters["decode_us"]),
+        "avg_encode_us": average(counters["encode_us"]),
+    }
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    """The mobile web chat client."""
+    return FileResponse(CLIENT_DIR / "index.html")
+
+
+@app.get("/dashboard")
+async def dashboard() -> FileResponse:
+    """Live metrics page; it polls /stats every second."""
+    return FileResponse(CLIENT_DIR / "dashboard.html")
 
 
 @app.websocket("/ws/{username}")
-async def chat_socket(websocket: WebSocket, username: str) -> None:
+async def chat_socket(websocket: WebSocket, username: str,
+                      protocol: str = DEFAULT_PROTOCOL) -> None:
     if not valid_label(username, MAX_USERNAME_LENGTH):
         await websocket.close(code=1008, reason="invalid username")
         return
+    codec = CODECS.get(protocol)
+    if codec is None:
+        await websocket.close(code=1008, reason="protocol must be json or text")
+        return
 
     await websocket.accept()
-    client = Client(websocket)
+    client = Client(websocket, codec)
     async with clients_lock:
         previous = clients.get(username)
         clients[username] = client
@@ -266,9 +361,9 @@ async def chat_socket(websocket: WebSocket, username: str) -> None:
             pass
 
     await send(client, {"type": "connected", "user": username,
-                        "rooms": sorted(user_rooms[username])})
+                        "rooms": sorted(user_rooms[username]), "protocol": codec.name})
     await broadcast_users()
-    print(f"[+] {username} connected ({len(clients)} online)")
+    print(f"[+] {username} connected via {codec.name} ({len(clients)} online)")
 
     try:
         while True:

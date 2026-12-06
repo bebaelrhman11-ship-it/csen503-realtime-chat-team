@@ -1,0 +1,597 @@
+// CSEN 503 mobile web client.
+//
+// What the client adds on top of the server's transport guarantees:
+// - Auto-reconnect: when the socket drops, it reconnects with back-off.
+// - No loss: every outgoing message waits in an outbox (saved in localStorage)
+//   and is resent with the SAME id until the server ACKs it.
+// - No duplication: the server ignores a repeated (sender, id), and the client
+//   stores messages by "from|id", so a message is shown once.
+// - Instant sync: after every (re)connect the client sends {type:"sync"}, so
+//   messages sent while it was offline appear without a manual refresh.
+//   It asks for after=0 and de-duplicates locally: seq is global, so a gap in
+//   one user's seq numbers is normal and "after=last seq" could skip a message
+//   that was delivered out of order.
+
+const LABEL = /^[\p{L}\p{N}_.-]+$/u; // same character rule as the server
+const RESEND_AFTER_MS = 3000;
+const MAX_ATTEMPTS = 10;
+const STATUS_RANK = { failed: 0, pending: 1, sent: 2, received: 2 };
+
+const state = {
+  me: null,
+  protocol: "json",
+  codec: null,
+  socket: null,
+  connected: false,
+  stopped: false,
+  reconnectDelay: 1000,
+  reconnectTimer: null,
+  messages: new Map(), // "from|id" -> message
+  outbox: new Map(),   // id -> { frame, lastSent, attempts }
+  sentAt: new Map(),   // id -> performance.now() when first sent (ACK latency)
+  ackSamples: [],
+  online: [],
+  rooms: new Set(),
+  active: null,        // "dm:<user>" or "room:<room>"
+  unread: new Map(),
+};
+
+const $ = (id) => document.getElementById(id);
+
+// ---------- storage (wrapped: storage can be unavailable on some phones) ----------
+
+function storageKey(name) {
+  return `csen503:${state.me}:${name}`;
+}
+
+function load(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function save(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage full or blocked: the app still works in memory */
+  }
+}
+
+let saveTimer = null;
+function persist() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    save(storageKey("messages"), [...state.messages.values()].slice(-2000));
+    save(storageKey("outbox"), [...state.outbox.values()].map((entry) => entry.frame));
+  }, 200);
+}
+
+// ---------- message bookkeeping ----------
+
+function messageKey(message) {
+  return `${message.from}|${message.id}`;
+}
+
+function conversationOf(message) {
+  if (message.kind === "group") return `room:${message.room}`;
+  return `dm:${message.from === state.me ? message.to : message.from}`;
+}
+
+// Insert or update one message; returns true if it was new.
+function upsert(message, status) {
+  const key = messageKey(message);
+  const existing = state.messages.get(key);
+  const bestStatus = existing && STATUS_RANK[existing.status] > STATUS_RANK[status]
+    ? existing.status : status;
+  state.messages.set(key, { ...existing, ...message, status: bestStatus });
+
+  if (!existing && message.from !== state.me) {
+    const conversation = conversationOf(message);
+    if (conversation !== state.active || document.hidden) {
+      state.unread.set(conversation, (state.unread.get(conversation) || 0) + 1);
+    }
+  }
+  return !existing;
+}
+
+function newId() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes); // works on plain http, unlike crypto.randomUUID
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${state.me}-${Date.now().toString(36)}-${hex}`;
+}
+
+// ---------- socket ----------
+
+function sendFrame(frame) {
+  if (!state.connected || state.socket?.readyState !== WebSocket.OPEN) return false;
+  state.socket.send(state.codec.encode(frame));
+  return true;
+}
+
+function connect() {
+  clearTimeout(state.reconnectTimer);
+  if (state.socket && state.socket.readyState <= WebSocket.OPEN) return;
+
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const url = `${scheme}://${location.host}/ws/${encodeURIComponent(state.me)}?protocol=${state.protocol}`;
+  setStatus("connecting");
+  const socket = new WebSocket(url);
+  state.socket = socket;
+
+  socket.onmessage = (event) => {
+    if (socket === state.socket) handleRaw(event.data);
+  };
+  socket.onclose = (event) => {
+    if (socket !== state.socket) return;
+    state.connected = false;
+    setStatus("offline");
+    if (event.code === 4000) {
+      state.stopped = true;
+      toast("This account was opened in another tab or phone.");
+      return;
+    }
+    if (!state.stopped) scheduleReconnect();
+  };
+}
+
+function scheduleReconnect() {
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = setTimeout(connect, state.reconnectDelay);
+  state.reconnectDelay = Math.min(state.reconnectDelay * 2, 8000);
+}
+
+// Resend every message the server has not ACKed yet.
+function flushOutbox(force) {
+  const now = Date.now();
+  let changed = false;
+  for (const [id, entry] of state.outbox) {
+    if (!force && now - entry.lastSent < RESEND_AFTER_MS) continue;
+    if (entry.attempts >= MAX_ATTEMPTS) {
+      // The server keeps refusing it (e.g. an invalid recipient): stop retrying.
+      state.outbox.delete(id);
+      const key = `${state.me}|${id}`;
+      const message = state.messages.get(key);
+      if (message) state.messages.set(key, { ...message, status: "failed" });
+      changed = true;
+      continue;
+    }
+    if (sendFrame(entry.frame)) {
+      entry.lastSent = now;
+      entry.attempts += 1;
+    }
+  }
+  if (changed || force) {
+    persist();
+    render();
+  }
+}
+
+// ---------- incoming frames ----------
+
+function handleRaw(raw) {
+  let frame;
+  try {
+    frame = state.codec.decode(raw);
+  } catch (error) {
+    console.warn("Could not decode frame", error, raw);
+    return;
+  }
+
+  switch (frame.type) {
+    case "connected":
+      state.connected = true;
+      state.reconnectDelay = 1000;
+      state.rooms = new Set(frame.rooms || []);
+      setStatus("online");
+      sendFrame({ type: "sync", after: 0 });
+      flushOutbox(true);
+      break;
+    case "users":
+      state.online = frame.online || [];
+      break;
+    case "history": {
+      // Messages missed while offline: one chime for the whole batch.
+      let latestNew = null;
+      for (const message of frame.messages || []) {
+        const mine = message.from === state.me;
+        if (upsert(message, mine ? "sent" : "received") && !mine) latestNew = message;
+      }
+      if (latestNew) notifyIncoming(latestNew);
+      break;
+    }
+    case "ack":
+      if (state.outbox.delete(frame.message.id)) Sounds.sent();
+      recordLatency(frame.message.id);
+      upsert(frame.message, "sent");
+      break;
+    case "chat":
+    case "group_chat": {
+      const mine = frame.message.from === state.me;
+      if (upsert(frame.message, mine ? "sent" : "received") && !mine) notifyIncoming(frame.message);
+      break;
+    }
+    case "room_joined":
+      state.rooms.add(frame.room);
+      openConversation(`room:${frame.room}`);
+      toast(`Joined #${frame.room} (${frame.members.length} members)`);
+      break;
+    case "room_left":
+      state.rooms.delete(frame.room);
+      break;
+    case "error":
+      toast(frame.reason);
+      break;
+    default:
+      break; // pong and future types need no UI
+  }
+  persist();
+  render();
+}
+
+// Sound + vibration for every new incoming message; a system notification
+// too when the tab is in the background (only on https or localhost, where
+// browsers allow notifications).
+function notifyIncoming(message) {
+  Sounds.incoming();
+  try {
+    navigator.vibrate?.([40, 60, 40]); // Android; iPhone browsers ignore it
+  } catch {
+    /* vibration not allowed */
+  }
+  if (document.hidden && "Notification" in window && Notification.permission === "granted") {
+    try {
+      const title = message.kind === "group" ? `${message.from} in #${message.room}` : message.from;
+      new Notification(title, { body: message.text, tag: conversationOf(message) });
+    } catch {
+      /* some mobile browsers only allow notifications from a service worker */
+    }
+  }
+}
+
+function askNotificationPermission() {
+  if ("Notification" in window && window.isSecureContext && Notification.permission === "default") {
+    Notification.requestPermission().catch(() => {});
+  }
+}
+
+function recordLatency(id) {
+  const started = state.sentAt.get(id);
+  if (started === undefined) return;
+  state.sentAt.delete(id);
+  state.ackSamples.push(performance.now() - started);
+  if (state.ackSamples.length > 20) state.ackSamples.shift();
+}
+
+// ---------- user actions ----------
+
+function sendMessage(text) {
+  const [kind, target] = splitConversation(state.active);
+  const id = newId();
+  const frame = kind === "room"
+    ? { type: "group_chat", id, room: target, text }
+    : { type: "chat", id, to: target, text };
+
+  upsert({ id, from: state.me, to: target, room: kind === "room" ? target : undefined,
+    text, ts: Date.now() / 1000, kind: kind === "room" ? "group" : "direct" }, "pending");
+  state.outbox.set(id, { frame, lastSent: 0, attempts: 0 });
+  if (state.connected) state.sentAt.set(id, performance.now());
+  flushOutbox(true);
+}
+
+function splitConversation(conversation) {
+  const at = conversation.indexOf(":");
+  return [conversation.slice(0, at), conversation.slice(at + 1)];
+}
+
+function openConversation(conversation) {
+  state.active = conversation;
+  state.unread.delete(conversation);
+  $("app-view").classList.add("chat-open");
+  render();
+  $("message-input").focus();
+}
+
+// ---------- rendering ----------
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function formatTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function conversationLabel(conversation) {
+  const [kind, target] = splitConversation(conversation);
+  return kind === "room" ? `# ${target}` : target;
+}
+
+function setStatus(status) {
+  $("status-dot").className = `dot ${status === "online" ? "online" : status === "offline" ? "offline" : ""}`;
+  $("status-text").textContent = {
+    online: "Connected",
+    offline: "Offline – reconnecting…",
+    connecting: "Connecting…",
+  }[status];
+}
+
+// Avatar colour is derived from the name, so each user keeps the same colour.
+function hueOf(name) {
+  let hue = 0;
+  for (const char of name) hue = (hue * 31 + char.codePointAt(0)) % 360;
+  return hue;
+}
+
+function avatar(name, { room = false, small = false, online = false } = {}) {
+  const classes = ["avatar", small && "small", room && "room", online && "is-online"].filter(Boolean);
+  const node = el("span", classes.join(" "), room ? "#" : [...name][0] || "?");
+  node.style.setProperty("--hue", hueOf(name));
+  return node;
+}
+
+function render() {
+  if (!state.me) return;
+  renderSidebar();
+  renderChat();
+  const samples = state.ackSamples;
+  $("latency").textContent = samples.length
+    ? `ACK ${Math.round(samples.reduce((a, b) => a + b, 0) / samples.length)} ms` : "";
+  const unread = [...state.unread.values()].reduce((a, b) => a + b, 0);
+  document.title = unread ? `(${unread}) CSEN 503 Chat` : "CSEN 503 Chat";
+}
+
+function renderSidebar() {
+  const chips = $("online-list");
+  chips.replaceChildren(...state.online.map((name) => {
+    const chip = el("button", "chip");
+    chip.type = "button";
+    chip.append(avatar(name, { small: true, online: true }), el("span", "", name === state.me ? "You" : name));
+    chip.onclick = () => openConversation(`dm:${name}`);
+    return chip;
+  }));
+
+  // Latest message per conversation, plus joined rooms with no messages yet.
+  const latest = new Map();
+  for (const message of state.messages.values()) {
+    const conversation = conversationOf(message);
+    const current = latest.get(conversation);
+    if (!current || message.ts > current.ts) latest.set(conversation, message);
+  }
+  for (const room of state.rooms) {
+    if (!latest.has(`room:${room}`)) latest.set(`room:${room}`, null);
+  }
+  if (state.active && !latest.has(state.active)) latest.set(state.active, null);
+
+  const items = [...latest.entries()]
+    .sort((a, b) => (b[1]?.ts ?? 0) - (a[1]?.ts ?? 0))
+    .map(([conversation, message]) => {
+      const [kind, target] = splitConversation(conversation);
+      const unread = state.unread.get(conversation);
+      const item = el("li", [conversation === state.active && "active", unread && "has-unread"].filter(Boolean).join(" "));
+      const top = el("div", "conv-top");
+      top.append(el("strong", "", conversationLabel(conversation)));
+      if (message) top.append(el("time", "", formatTime(message.ts)));
+      const text = el("div", "conv-text");
+      const preview = message
+        ? `${message.from === state.me ? "You: " : kind === "room" ? `${message.from}: ` : ""}${message.text}`
+        : "No messages yet";
+      text.append(top, el("span", "preview", preview));
+      item.append(avatar(target, { room: kind === "room", online: kind === "dm" && state.online.includes(target) }), text);
+      if (unread) item.append(el("span", "unread", String(unread)));
+      item.onclick = () => openConversation(conversation);
+      return item;
+    });
+  $("conversation-list").replaceChildren(...items);
+}
+
+// New bubbles get a short "pop" animation. Each render rebuilds the list, so
+// the animation is continued with a negative delay instead of restarting.
+const BUBBLE_MS = 300;
+const firstSeen = new Map(); // message key -> performance.now() when first drawn
+let lastRenderedConversation = null;
+
+function renderChat() {
+  const conversation = state.active;
+  const input = $("message-input");
+  const sendButton = $("composer").querySelector("button");
+  const chatAvatar = $("chat-avatar");
+  if (!conversation) {
+    $("chat-name").textContent = "Pick a chat";
+    $("chat-sub").textContent = "";
+    chatAvatar.classList.add("hidden");
+    $("leave-room").classList.add("hidden");
+    $("message-list").replaceChildren();
+    input.disabled = sendButton.disabled = true;
+    return;
+  }
+
+  const [kind, target] = splitConversation(conversation);
+  const isRoom = kind === "room";
+  const joined = isRoom && state.rooms.has(target);
+  const online = !isRoom && state.online.includes(target);
+  $("chat-name").textContent = conversationLabel(conversation);
+  const sub = $("chat-sub");
+  sub.textContent = isRoom
+    ? (joined ? "group chat" : "you left this room")
+    : (online ? "online" : "offline – delivered when they reconnect");
+  sub.classList.toggle("online", online);
+  chatAvatar.replaceWith(Object.assign(avatar(target, { room: isRoom, online }), { id: "chat-avatar" }));
+  $("leave-room").classList.toggle("hidden", !joined);
+  input.disabled = sendButton.disabled = isRoom && !joined;
+
+  const list = $("message-list");
+  const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+  const messages = [...state.messages.values()]
+    .filter((message) => conversationOf(message) === conversation)
+    // Server order (seq) first; messages still waiting for an ACK go last.
+    .sort((a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity) || a.ts - b.ts);
+
+  const now = performance.now();
+  const animate = conversation === lastRenderedConversation;
+  lastRenderedConversation = conversation;
+
+  if (!messages.length) {
+    list.replaceChildren(el("li", "empty", "No messages yet. Say hi 👋"));
+    return;
+  }
+
+  list.replaceChildren(...messages.map((message, index) => {
+    const key = messageKey(message);
+    if (!firstSeen.has(key)) firstSeen.set(key, animate ? now : -Infinity);
+    const age = now - firstSeen.get(key);
+
+    const mine = message.from === state.me;
+    const previous = messages[index - 1];
+    const continued = previous && previous.from === message.from && message.ts - previous.ts < 300;
+    const item = el("li", ["msg", mine && "mine", continued && "cont",
+      message.status === "failed" && "failed", age < BUBBLE_MS && "fresh"].filter(Boolean).join(" "));
+    if (age < BUBBLE_MS) item.style.animationDelay = `-${Math.round(age)}ms`;
+    item.style.setProperty("--hue", hueOf(message.from));
+
+    if (isRoom && !mine && !continued) item.append(el("span", "from", message.from));
+    item.append(document.createTextNode(message.text));
+    const tick = { pending: " ⏱", sent: " ✓", received: "", failed: " ✗ not sent" }[message.status] ?? "";
+    item.append(el("span", "meta", `${formatTime(message.ts)}${mine ? tick : ""}`));
+    return item;
+  }));
+  // Jump to the newest message when a chat opens or when already at the bottom.
+  if (nearBottom || !animate) list.scrollTop = list.scrollHeight;
+}
+
+let toastTimer = null;
+function toast(text) {
+  const box = $("toast");
+  box.textContent = text;
+  box.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => box.classList.add("hidden"), 3500);
+}
+
+// ---------- start / stop ----------
+
+function start(username, protocol) {
+  state.me = username;
+  state.protocol = protocol;
+  state.codec = CODECS[protocol];
+  state.stopped = false;
+  state.messages = new Map(load(storageKey("messages"), []).map((m) => [messageKey(m), m]));
+  state.outbox = new Map(load(storageKey("outbox"), [])
+    .map((frame) => [frame.id, { frame, lastSent: 0, attempts: 0 }]));
+
+  save("csen503:last", { username, protocol, active: true });
+  $("me-name").textContent = username;
+  $("me-avatar").replaceWith(Object.assign(avatar(username), { id: "me-avatar" }));
+  updateSoundButton();
+  $("protocol-badge").textContent = protocol === "text" ? "TXT1" : "JSON";
+  $("login-view").classList.add("hidden");
+  $("app-view").classList.remove("hidden");
+  render();
+  connect();
+}
+
+function logout() {
+  state.stopped = true;
+  clearTimeout(state.reconnectTimer);
+  state.socket?.close(1000, "logout");
+  save("csen503:last", { ...load("csen503:last", {}), active: false });
+  location.reload();
+}
+
+$("login-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const username = $("username").value.trim();
+  if (!LABEL.test(username)) {
+    $("login-error").textContent = "Use letters, digits, dots, underscores or hyphens only.";
+    return;
+  }
+  Sounds.unlock();               // the Join tap allows sound from now on
+  askNotificationPermission();
+  start(username, $("protocol").value);
+});
+
+function updateSoundButton() {
+  const button = $("sound-toggle");
+  button.textContent = Sounds.enabled ? "🔔" : "🔕";
+  button.title = Sounds.enabled ? "Sound on" : "Sound off";
+}
+
+$("sound-toggle").addEventListener("click", () => {
+  Sounds.enabled = !Sounds.enabled;
+  save("csen503:sound", Sounds.enabled);
+  Sounds.unlock();
+  askNotificationPermission();
+  updateSoundButton();
+  if (Sounds.enabled) Sounds.incoming(); // preview
+});
+
+// Browsers (especially iPhone Safari) only allow audio after a tap.
+for (const type of ["pointerdown", "touchend", "keydown"]) {
+  document.addEventListener(type, () => Sounds.unlock(), { passive: true });
+}
+Sounds.enabled = load("csen503:sound", true);
+
+$("composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = $("message-input").value;
+  if (!text.trim() || !state.active) return;
+  sendMessage(text);
+  $("message-input").value = "";
+});
+
+$("new-dm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const name = $("new-dm-name").value.trim();
+  if (!LABEL.test(name)) return toast("Enter a valid username");
+  $("new-dm-name").value = "";
+  openConversation(`dm:${name}`);
+});
+
+$("join-room").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const room = $("join-room-name").value.trim();
+  if (!LABEL.test(room)) return toast("Room names use letters, digits, dots, underscores or hyphens");
+  if (!sendFrame({ type: "join_room", room })) return toast("Not connected yet");
+  $("join-room-name").value = "";
+});
+
+$("leave-room").addEventListener("click", () => {
+  const [, room] = splitConversation(state.active);
+  sendFrame({ type: "leave_room", room });
+});
+
+$("back").addEventListener("click", () => {
+  $("app-view").classList.remove("chat-open");
+});
+
+$("logout").addEventListener("click", logout);
+
+// Phones pause background tabs; reconnect as soon as the page is back.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !state.me) return;
+  // Messages that arrived while the tab was hidden are now seen.
+  if (state.active) state.unread.delete(state.active);
+  render();
+  if (!state.connected && !state.stopped) connect();
+});
+window.addEventListener("online", () => {
+  if (state.me && !state.connected && !state.stopped) connect();
+});
+setInterval(() => {
+  if (state.connected) flushOutbox(false);
+}, 1000);
+
+// Resume the last session after a page reload.
+const last = load("csen503:last", null);
+if (last) {
+  $("username").value = last.username || "";
+  $("protocol").value = last.protocol || "json";
+  if (last.active && LABEL.test(last.username || "")) start(last.username, last.protocol || "json");
+}
