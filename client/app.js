@@ -370,8 +370,15 @@ function renderSidebar() {
   }
   if (state.active && !latest.has(state.active)) latest.set(state.active, null);
 
+  const query = ($("chat-search")?.value || "").trim().toLowerCase();
   const items = [...latest.entries()]
     .sort((a, b) => (b[1]?.ts ?? 0) - (a[1]?.ts ?? 0))
+    .filter(([conversation, message]) => {
+      if (!query) return true;
+      const label = conversationLabel(conversation).toLowerCase();
+      const preview = message?.text?.toLowerCase() || "";
+      return label.includes(query) || preview.includes(query);
+    })
     .map(([conversation, message]) => {
       const [kind, target] = splitConversation(conversation);
       const unread = state.unread.get(conversation);
@@ -474,6 +481,9 @@ function toast(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => box.classList.add("hidden"), 3500);
 }
+
+// Live filter for the conversation list.
+$("chat-search").addEventListener("input", renderSidebar);
 
 // ---------- start / stop ----------
 
