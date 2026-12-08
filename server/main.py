@@ -1,19 +1,52 @@
-"""CSEN 503 in-memory chat server: WebSocket transport with JSON frames."""
+"""CSEN 503 chat server: WebSocket transport, persistence, pluggable protocols.
+
+Transport: one WebSocket (over TCP) per user, handled in this file.
+Application layer: each socket speaks one codec from server/protocols
+(JSON or the custom TXT1 text protocol); frames are dicts inside the server.
+The mobile web client in client/ is served from / and live metrics from /dashboard.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import time
-from collections import defaultdict, deque
+from collections import defaultdict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
-app = FastAPI(title="CSEN 503 Chat Server")
+from . import auth, monitoring, network
+from .database import db
+from .protocols import CODECS, DEFAULT_PROTOCOL, Codec
+
+CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
+PORT = network.PORT
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    stored, members = db.load()
+    for message, recipients in stored:
+        store_message(message, set(recipients))
+    for room, username in members:
+        rooms[room].add(username)
+        user_rooms[username].add(room)
+    global next_message_seq
+    next_message_seq = db.next_seq()
+    network.print_addresses(PORT)
+    yield
+
+
+app = FastAPI(title="CSEN 503 Chat Server", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=CLIENT_DIR), name="static")
+app.include_router(auth.router)
+app.include_router(monitoring.router)
 
 MAX_FRAME_BYTES = 16_384
 MAX_TEXT_LENGTH = 2_000
@@ -28,14 +61,14 @@ class Client:
     """One active socket for a username, with serialized writes."""
 
     websocket: WebSocket
+    codec: Codec
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 clients: dict[str, Client] = {}
 clients_lock = asyncio.Lock()
 
-# All queues and IDs are in memory. They survive socket disconnects, but not a
-# server restart; persistent history belongs in the database layer.
+# Fast in-memory indexes are rebuilt from the database on startup.
 messages: list[dict[str, Any]] = []
 messages_by_id: dict[tuple[str, str], dict[str, Any]] = {}
 history_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -45,15 +78,7 @@ history_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
 rooms: dict[str, set[str]] = defaultdict(set)
 user_rooms: dict[str, set[str]] = defaultdict(set)
 
-started_at = time.time()
-metrics: dict[str, int] = {
-    "frames_received": 0,
-    "frames_sent": 0,
-    "bytes_received": 0,
-    "bytes_sent": 0,
-}
-recent_frames: deque[float] = deque()
-recent_processing_ms: deque[float] = deque(maxlen=1_000)
+next_message_seq = 1
 
 
 def valid_label(value: object, limit: int) -> bool:
@@ -74,15 +99,20 @@ def valid_message_id(value: object) -> bool:
 
 
 async def send(client: Client, payload: dict[str, Any]) -> bool:
-    """Send a JSON frame safely; a dead client never breaks other clients."""
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    """Encode a frame in the client's protocol and send it safely.
+
+    A dead client never breaks other clients: send errors are contained here.
+    """
+    started = time.perf_counter()
+    encoded = client.codec.encode(payload)
+    encode_us = (time.perf_counter() - started) * 1_000_000
     try:
         async with client.send_lock:
             await client.websocket.send_text(encoded)
     except Exception:
         return False
-    metrics["frames_sent"] += 1
-    metrics["bytes_sent"] += len(encoded.encode("utf-8"))
+    size = len(encoded.encode("utf-8"))
+    monitoring.record_sent(client.codec.name, size, encode_us)
     return True
 
 
@@ -122,21 +152,32 @@ async def fail(client: Client, reason: str) -> None:
 
 
 async def handle_frame(username: str, client: Client, raw: str) -> None:
+    size = len(raw.encode("utf-8"))
+    monitoring.record_received(client.codec.name, size)
     started = time.perf_counter()
-    metrics["frames_received"] += 1
-    metrics["bytes_received"] += len(raw.encode("utf-8"))
-    recent_frames.append(time.time())
+    try:
+        await _handle_frame(username, client, raw, size)
+    finally:
+        monitoring.record_processing((time.perf_counter() - started) * 1_000)
 
-    if len(raw.encode("utf-8")) > MAX_FRAME_BYTES:
+
+async def _handle_frame(username: str, client: Client, raw: str, size: int) -> None:
+    global next_message_seq
+
+    if size > MAX_FRAME_BYTES:
         await fail(client, "frame exceeds the 16 KB limit")
         return
+    # Application layer: turn the wire text into a dict with the socket's codec.
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        await fail(client, "frame must contain valid JSON")
+        decode_started = time.perf_counter()
+        data = client.codec.decode(raw)
+    except ValueError as error:
+        monitoring.record_decode(client.codec.name, (time.perf_counter() - decode_started) * 1_000_000)
+        await fail(client, f"{client.codec.name} frame could not be decoded: {error}")
         return
+    monitoring.record_decode(client.codec.name, (time.perf_counter() - decode_started) * 1_000_000)
     if not isinstance(data, dict) or not isinstance(data.get("type"), str):
-        await fail(client, "frame must be a JSON object with a string type")
+        await fail(client, "frame must have a string type")
         return
 
     kind = data["type"]
@@ -154,11 +195,13 @@ async def handle_frame(username: str, client: Client, raw: str) -> None:
         elif kind == "join_room":
             rooms[room].add(username)
             user_rooms[username].add(room)
+            db.set_membership(room, username, True)
             await send(client, {"type": "room_joined", "room": room,
                                 "members": sorted(rooms[room])})
         else:
             rooms[room].discard(username)
             user_rooms[username].discard(room)
+            db.set_membership(room, username, False)
             await send(client, {"type": "room_left", "room": room})
 
     elif kind == "chat":
@@ -174,13 +217,19 @@ async def handle_frame(username: str, client: Client, raw: str) -> None:
             if stored is not None:
                 await send(client, {"type": "ack", "message": stored})
             else:
-                message = {"id": message_id, "seq": len(messages) + 1,
+                message = {"id": message_id, "seq": next_message_seq,
                            "from": username, "to": recipient, "text": text,
                            "ts": time.time(), "kind": "direct"}
-                store_message(message, {username, recipient})
-                await send(client, {"type": "ack", "message": message})
-                if recipient != username:
-                    await send_user(recipient, {"type": "chat", "message": message})
+                recipients = {username, recipient}
+                if db.save_message(message, recipients):
+                    next_message_seq += 1
+                    store_message(message, recipients)
+                    monitoring.record_message()
+                    await send(client, {"type": "ack", "message": message})
+                    if recipient != username:
+                        await send_user(recipient, {"type": "chat", "message": message})
+                else:
+                    await fail(client, "message could not be stored")
 
     elif kind == "group_chat":
         message_id, room, text = data.get("id"), data.get("room"), data.get("text")
@@ -197,64 +246,54 @@ async def handle_frame(username: str, client: Client, raw: str) -> None:
             if stored is not None:
                 await send(client, {"type": "ack", "message": stored})
             else:
-                message = {"id": message_id, "seq": len(messages) + 1,
+                message = {"id": message_id, "seq": next_message_seq,
                            "from": username, "to": room, "room": room,
                            "text": text, "ts": time.time(), "kind": "group"}
-                store_message(message, set(rooms[room]))
-                await send(client, {"type": "ack", "message": message})
-                await fan_out_room(room, message)
+                recipients = set(rooms[room])
+                if db.save_message(message, recipients):
+                    next_message_seq += 1
+                    store_message(message, recipients)
+                    monitoring.record_message()
+                    await send(client, {"type": "ack", "message": message})
+                    await fan_out_room(room, message)
+                else:
+                    await fail(client, "message could not be stored")
 
     elif kind == "ping":
         await send(client, {"type": "pong", "ts": time.time()})
     else:
         await fail(client, f"unknown message type: {kind[:64]}")
 
-    recent_processing_ms.append((time.perf_counter() - started) * 1_000)
-
-
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/stats")
-async def get_stats() -> dict[str, Any]:
-    now = time.time()
-    while recent_frames and now - recent_frames[0] > 10:
-        recent_frames.popleft()
-    samples = list(recent_processing_ms)
-    return {
-        "active_connections": len(clients),
-        "online_users": sorted(clients),
-        "stored_messages": len(messages),
-        "rooms": {room: sorted(members) for room, members in sorted(rooms.items()) if members},
-        "frames_received": metrics["frames_received"],
-        "frames_sent": metrics["frames_sent"],
-        "bytes_received": metrics["bytes_received"],
-        "bytes_sent": metrics["bytes_sent"],
-        "frames_per_second_last_10s": round(len(recent_frames) / 10, 2),
-        "average_server_processing_ms": round(sum(samples) / len(samples), 3) if samples else 0,
-        "uptime_seconds": round(now - started_at, 1),
-        "storage": "in-memory; messages clear when the server restarts",
-    }
-
-
-@app.get("/", response_class=HTMLResponse)
-async def index() -> str:
-    return """<!doctype html><html><head><meta charset='utf-8'><title>Chat server</title></head>
-    <body><h1>CSEN 503 chat server</h1><p>Transport server is running.</p>
-    <p>Health: <a href='/health'>/health</a> · Metrics: <a href='/stats'>/stats</a></p>
-    <p>The mobile chat UI is provided by the client layer.</p></body></html>"""
+@app.get("/")
+async def index() -> FileResponse:
+    """The mobile web chat client."""
+    return FileResponse(CLIENT_DIR / "index.html")
 
 
 @app.websocket("/ws/{username}")
-async def chat_socket(websocket: WebSocket, username: str) -> None:
+async def chat_socket(websocket: WebSocket, username: str,
+                      protocol: str = DEFAULT_PROTOCOL) -> None:
     if not valid_label(username, MAX_USERNAME_LENGTH):
         await websocket.close(code=1008, reason="invalid username")
         return
+    codec = CODECS.get(protocol)
+    if codec is None:
+        await websocket.close(code=1008, reason="protocol must be json or text")
+        return
+
+    client = Client(websocket, codec)
+    if not auth.may_connect(username, websocket.query_params.get("token")):
+        await websocket.accept()
+        await send(client, {"type": "error", "reason": "authentication required"})
+        await websocket.close(code=4401, reason="authentication required")
+        return
 
     await websocket.accept()
-    client = Client(websocket)
     async with clients_lock:
         previous = clients.get(username)
         clients[username] = client
@@ -266,9 +305,9 @@ async def chat_socket(websocket: WebSocket, username: str) -> None:
             pass
 
     await send(client, {"type": "connected", "user": username,
-                        "rooms": sorted(user_rooms[username])})
+                        "rooms": sorted(user_rooms[username]), "protocol": codec.name})
     await broadcast_users()
-    print(f"[+] {username} connected ({len(clients)} online)")
+    print(f"[+] {username} connected via {codec.name} ({len(clients)} online)")
 
     try:
         while True:
