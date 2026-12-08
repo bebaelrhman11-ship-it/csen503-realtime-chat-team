@@ -4,3 +4,8 @@ __pycache__/
 venv/
 .pytest_cache/
 .coverage
+
+# SQLite database (holds password hashes; never commit it)
+*.db
+*.db-wal
+*.db-shm
