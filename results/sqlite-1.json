@@ -1,0 +1,20 @@
+[
+  {
+    "protocol": "json",
+    "messages": 200,
+    "avg_ack_ms": 2.508,
+    "avg_delivery_ms": 2.705,
+    "p95_delivery_ms": 3.882,
+    "avg_chat_frame_bytes": 114.9,
+    "avg_delivered_frame_bytes": 200.1
+  },
+  {
+    "protocol": "text",
+    "messages": 200,
+    "avg_ack_ms": 2.403,
+    "avg_delivery_ms": 2.629,
+    "p95_delivery_ms": 4.145,
+    "avg_chat_frame_bytes": 132.9,
+    "avg_delivered_frame_bytes": 195.6
+  }
+]

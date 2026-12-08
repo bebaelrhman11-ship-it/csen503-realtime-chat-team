@@ -1,0 +1,9 @@
+{
+  "clients_connected": 20,
+  "connect_seconds": 0.1804,
+  "messages_sent": 19,
+  "messages_delivered": 19,
+  "average_ack_and_delivery_ms": 52.609,
+  "delivery_rate_messages_per_second": 323.37,
+  "measurement": "localhost or specified network; record the test location"
+}

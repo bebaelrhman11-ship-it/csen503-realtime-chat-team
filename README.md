@@ -70,32 +70,32 @@ The server turns every frame into the same Python dict. A codec (`server/protoco
 
 ## Performance evaluation
 
-Run the server, then each script from a second terminal. Note the network and client count with each result.
+Run each script from a second terminal. Localhost rows are the mean of 3 runs (raw data: `results/`).
 
 **1. Protocol comparison:** `py scripts/protocol_compare.py --messages 200`
 
-| Protocol | Avg ACK (ms) | Avg delivery (ms) | p95 delivery (ms) | Sent frame (B) | Delivered frame (B) |
+| Protocol (localhost) | Avg ACK (ms) | Avg delivery (ms) | p95 delivery (ms) | Sent frame (B) | Delivered frame (B) |
 |---|---|---|---|---|---|
-| JSON | | | | | |
-| TXT1 | | | | | |
+| JSON | 2.70 | 2.94 | 4.54 | 114.9 | 200.4 |
+| TXT1 | 2.71 | 3.00 | 5.06 | 132.9 | 195.9 |
 
 **2. Scalability:** `py scripts/scalability.py --clients N`
 
-| Clients | Connect time (s) | Avg ACK + delivery (ms) | Throughput (msg/s) |
+| Clients (localhost) | Connect time (s) | Avg ACK + delivery (ms) | Throughput (msg/s) |
 |---|---|---|---|
-| 10 | | | |
-| 20 | | | |
+| 10 | 0.126 | 24.3 | 308 |
+| 20 | 0.176 | 54.6 | 315 |
 
-**3. Near vs far from the router:** tap **Test** on a phone (20 pings) next to the router, then far from it.
+**3. Near vs far from the router:** from the laptop, `ping <phone-ip> -n 20` with the phone next to the router, then far from it.
 
-| Position | Avg RTT (ms) | Min (ms) | Max (ms) |
+| Position (Wi-Fi) | Avg RTT (ms) | Min (ms) | Max (ms) |
 |---|---|---|---|
-| Near | | | |
-| Far | | | |
+| Near | 47 | 3 | 103 |
+| Far | 67 | 19 | 105 |
 
-**4. SQLite vs in-memory (additional feature):** run `$env:CHAT_STORAGE="memory"`, start the server, run `py scripts/protocol_compare.py --save results/memory.json`. Stop it, run `Remove-Item Env:CHAT_STORAGE`, restart and save `results/sqlite.json`. Check the dashboard's **Storage** line before each run. Use the JSON row of each file.
+**4. SQLite vs in-memory (additional feature):** run `$env:CHAT_STORAGE="memory"`, start the server, run `py scripts/protocol_compare.py --save results/memory-1.json`. Stop it, run `Remove-Item Env:CHAT_STORAGE`, restart and save `results/sqlite-1.json`. Check the dashboard's **Storage** line before each run. Use the JSON row of each file.
 
-| Storage | Avg ACK, JSON (ms) | Avg delivery, JSON (ms) | History after restart |
+| Storage (localhost) | Avg ACK, JSON (ms) | Avg delivery, JSON (ms) | History after restart |
 |---|---|---|---|
-| In-memory | | | Lost |
-| SQLite | | | Kept |
+| In-memory | 0.75 | 0.99 | Lost |
+| SQLite | 2.70 | 2.94 | Kept |
