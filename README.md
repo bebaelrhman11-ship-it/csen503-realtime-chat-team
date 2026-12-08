@@ -1,133 +1,101 @@
-# CSEN 503 real-time chat
+# CSEN 503 Real-Time Chat
 
-Real-time messaging for CSEN 503: a Python server (WebSocket over TCP) and a mobile-friendly web client. Two application-layer protocols are supported on the same server: JSON frames and TXT1, a custom line-based text protocol. Clients using different protocols can chat with each other.
+A Python server (FastAPI, WebSocket over TCP) on a laptop, and a mobile web client on each phone. Two application-layer protocols (JSON and TXT1) run on the same server, and clients on different protocols can chat with each other.
 
 ## Project layout
 
-| Path | Layer | Purpose |
+| Owner | Files | Purpose |
 |---|---|---|
-| `server/main.py` | Transport | WebSocket endpoint, ACKs, duplicate suppression, offline queue, rooms, `/stats` |
-| `server/protocols/json_codec.py` | Application | Protocol 1: one JSON object per frame |
-| `server/protocols/text_codec.py` | Application | Protocol 2: TXT1 custom text protocol (format documented in the file) |
-| `client/index.html`, `client/app.js`, `client/style.css` | Application | Mobile web chat UI with outbox, auto-reconnect and sync |
-| `client/protocols.js` | Application | Browser versions of both codecs |
-| `client/dashboard.html` | Application | Live server metrics page |
-| `scripts/` | Testing | Transport checks, scalability and protocol comparison |
+| A: Habiba | `server/main.py`, `scripts/transport_checks.py`, `scripts/scalability.py` | Transport, ACKs, dedupe, sync, rooms |
+| B: Bavly | `server/protocols/`, `server/auth.py`, `client/protocols.js`, `scripts/protocol_compare.py` | Codecs, message rules, login |
+| C: John | `client/index.html`, `client/app.js`, `client/style.css`, `client/sounds.js` | Mobile UI, outbox, reconnect |
+| D: Amir | `server/database.py`, `server/monitoring.py`, `server/network.py`, `client/dashboard.html` | SQLite, metrics, LAN setup |
 
-## Run the server
-
-From the project root on Windows:
+## Run it
 
 ```powershell
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-py -m pip install -r requirements.txt
+py -m venv .venv; .venv\Scripts\Activate.ps1; py -m pip install -r requirements.txt
 py -m uvicorn server.main:app --host 0.0.0.0 --port 8000
 ```
 
-In Command Prompt (cmd) activate with `.venv\Scripts\activate` instead of `Activate.ps1`. On startup the server prints the address phones should open.
+- The server prints the phone URL (`http://<laptop-ip>:8000/`) and the dashboard URL. `/stats` returns all metrics as JSON, `/health` the server status.
 
-- `http://<server-ip>:8000/` is the mobile chat client. Pick a username and a protocol (JSON or TXT1).
-- `http://<server-ip>:8000/dashboard` shows live metrics, refreshed every second, including a JSON vs TXT1 table.
-- `http://127.0.0.1:8000/health` returns server health.
-- `http://127.0.0.1:8000/stats` returns connection, message, byte, room, processing and per-protocol counters as JSON.
-- WebSocket clients connect to `ws://<server-ip>:8000/ws/<username>?protocol=json` or `?protocol=text`. Without `protocol` the server uses JSON.
+## Network and link layer
 
-For phone testing, connect the laptop and phones to the same Wi-Fi. Find the laptop IPv4 address with `ipconfig`, allow Python on the Windows Firewall's Private network if needed, then use that address in the WebSocket URL. Do not use `localhost` from a phone; it refers to that phone itself.
+- Laptop and phones join the **same Wi-Fi (one subnet)**; the router gives each a private IPv4 address by DHCP. The server binds `0.0.0.0:8000` (every interface).
+- `server/network.py` finds the laptop's LAN address (a UDP `connect` picks the route without sending a packet). Without internet it ranks local addresses, Wi-Fi ranges (`192.168.*`, `10.*`) before virtual adapters (`172.16-31.*`).
+- Firewall: set the Wi-Fi to **Private**, then once in admin PowerShell: `netsh advfirewall firewall add rule name="CSEN503 chat" dir=in action=allow protocol=TCP localport=8000 profile=private`.
+- Phones never use `localhost` (that is the phone itself). If campus Wi-Fi isolates clients, use a hotspot.
 
-## Server and transport
+## Transport layer
 
-- One active WebSocket is kept per username. A newer connection replaces an older socket for the same username. A disconnect only removes the socket if it is still the current one.
-- Every chat has a client-generated `id`; the server assigns a monotonically increasing `seq` and timestamp. A resend from the same sender with the same ID gets the original ACK and is not stored or delivered twice.
-- Direct messages are stored for both participants. If the recipient is offline, the message remains in the in-memory history and is returned by `sync` after reconnect.
-- Rooms are server-managed. Membership remains in memory while a user is disconnected. Room messages are stored for all current members and fanned out to connected members.
-- The message queue and room state are in memory only; restarting the server clears them. Permanent cross-device history is a separate database task.
-- All outbound sends use a per-socket lock. A failed send is contained to that socket, and a single disconnect does not stop other clients.
-- Frame, username, room, message ID, and text sizes are checked before data is stored. Malformed frames receive an `error` response.
+- **TCP through WebSocket:** `ws://<ip>:8000/ws/<username>?protocol=json|text&token=…`. Browsers cannot open raw TCP sockets, so WebSocket is the TCP option a phone has.
+- **Many clients:** asyncio runs each socket in its own task. One socket per username; a newer connection replaces the older one.
+- **No loss:** the client keeps each message in an outbox (`localStorage`) and resends it with the same `id` every 3 s and after every reconnect, until the server's `ack`.
+- **No duplication:** messages are keyed by `(sender, id)`; a resend gets the original `ack` and is not stored or delivered again.
+- **Offline sync:** each message gets a global `seq`. After every (re)connect the client sends `sync` and gets its direct and room messages.
+- **Closed sockets:** one send lock per socket; a failed send or disconnect removes only that socket.
+- `py scripts/transport_checks.py` tests delivery, ACKs, dedupe, rooms, offline sync and closing one socket.
 
-## WebSocket JSON frame contract
+## Application layer: two protocols
 
-Each WebSocket text frame contains exactly one JSON object.
+The server turns every frame into the same Python dict. A codec (`server/protocols/`) only decides how that dict is written to one WebSocket text frame, so the transport code is the same for both.
 
-| Direction | Type | Fields | Meaning |
+| Client → server | Fields | Server → client | Fields |
 |---|---|---|---|
-| Client to server | `sync` | `after` (non-negative sequence) | Return this user's direct and room messages with a greater `seq`. |
-| Client to server | `chat` | `id`, `to`, `text` | Store and deliver a direct message. |
-| Client to server | `join_room` | `room` | Add the user to a room and return its online membership. |
-| Client to server | `leave_room` | `room` | Remove the user from the room. |
-| Client to server | `group_chat` | `id`, `room`, `text` | Store and fan out a message to room members. |
-| Client to server | `ping` | none | Request a `pong` response. |
-| Server to client | `connected` | `user`, `rooms` | Confirm the username and remembered room memberships. |
-| Server to client | `users` | `online` | Current online usernames. |
-| Server to client | `history` | `messages` | Response to `sync`. |
-| Server to client | `ack` | `message` | Server accepted/stored a chat frame; safe for the sender to remove it from its outbox. |
-| Server to client | `chat` | `message` | New direct message. |
-| Server to client | `group_chat` | `message` | New room message. |
-| Server to client | `room_joined` | `room`, `members` | Room join confirmation. |
-| Server to client | `room_left` | `room` | Room leave confirmation. |
-| Server to client | `error` | `reason` | Invalid frame or operation. |
+| `chat` | `id`, `to`, `text` | `ack`, `chat`, `group_chat` | `message` |
+| `group_chat` | `id`, `room`, `text` | `history` | `messages` |
+| `join_room`, `leave_room` | `room` | `connected`, `users` | `user`, `rooms` / `online` |
+| `sync` | `after` | `room_joined`, `room_left` | `room`, `members` |
+| `ping` | none | `pong`, `error` | `ts` / `reason` |
 
-Stored message fields are `id`, `seq`, `from`, `to`, `text`, `ts`, and `kind`; group messages also contain `room`. A direct-message example is `{"type":"chat","id":"device-123","to":"Mona","text":"Hello"}`. A group example is `{"type":"group_chat","id":"device-124","room":"team","text":"Hello everyone"}`.
+- **Protocol 1, JSON:** one JSON object per frame, e.g. `{"type":"chat","id":"d-1","to":"Mona","text":"Hi"}`.
+- **Protocol 2, TXT1 (custom):** line 1 is `TXT1 <type>`, then one `key=value` per line; an empty line starts a message record. Values are percent-encoded UTF-8, so text can hold `=`, newlines or Arabic.
+- **Rules** (`rules.py`): frame ≤ 16 KB, text 1–2000 characters, names of letters, digits, `.`, `_`, `-`. A bad frame gets an `error` frame and is never stored.
 
-## Application layer
+## Additional features
 
-### Protocol 2: TXT1 text frames
+**1. Group chat:** the server fans each room message out to every member; offline members get it through `sync`.
 
-The server decodes every frame into the same dict, whichever protocol the socket uses, so the frame types and fields in the table above are the same in both protocols. Only the wire format changes.
+**2. Accounts and persistent history (SQLite)**
+- `POST /api/register` and `/api/login` store only a random salt and a PBKDF2-SHA256 hash (200,000 rounds), and return a signed token (HMAC-SHA256, 7 days). A registered name cannot connect without it (close code `4401`).
+- Schema (`server/database.py`): `messages` (`seq` primary key, `UNIQUE(sender, id)` for dedupe), `message_recipients` (who may see each message), `room_members`, `users`, `meta` (token secret). WAL journal with `synchronous=FULL`: a message is on disk before its `ack`.
+- Every message is saved before delivery and reloaded on start, so history and `seq` survive a restart and any device that signs in gets the full history.
+- `CHAT_STORAGE=memory` turns persistence off for the comparison; any value other than `sqlite`/`memory` stops the server. `*.db` is git-ignored (password hashes).
 
-- Line 1 is `TXT1 <type>`. Header fields follow as `key=value`, one per line.
-- An empty line starts a message record (`ack`, `chat`, `group_chat` carry one; `history` carries any number).
-- Values are percent-encoded UTF-8, so text may contain `=`, newlines or Arabic. List fields (`online`, `members`, `rooms`) are comma-separated. `seq` and `after` are integers and `ts` is a float.
+## Monitoring
 
-```text
-TXT1 chat
-id=device-123
-to=Mona
-text=Hello%20there
-```
+- `server/monitoring.py` counts messages, frames and bytes; frames and bytes also per protocol. `/dashboard` refreshes from `/stats` every second.
+- Shown: active connections, online users, rooms, messages/s, frames/s, KB/s in and out (last 10 s), processing time, storage mode, and JSON vs TXT1 frame size and encode/decode time.
 
-The server delivers it as:
+## Performance evaluation
 
-```text
-TXT1 chat
+Run the server, then each script from a second terminal. Note the network and client count with each result.
 
-id=device-123
-seq=7
-from=Ali
-to=Mona
-text=Hello%20there
-ts=1765000000.25
-kind=direct
-```
+**1. Protocol comparison:** `py scripts/protocol_compare.py --messages 200`
 
-### Web client behaviour
+| Protocol | Avg ACK (ms) | Avg delivery (ms) | p95 delivery (ms) | Sent frame (B) | Delivered frame (B) |
+|---|---|---|---|---|---|
+| JSON | | | | | |
+| TXT1 | | | | | |
 
-- **Distinct chat logs:** one conversation per user (direct) and per room, with unread counts. On phones the list and the open chat are separate screens.
-- **No loss:** each outgoing message is shown as pending (⏱) and kept in an outbox in `localStorage`. It is resent with the same `id` every 3 s, and after every reconnect, until the server ACKs it (✓). After 10 unACKed attempts while connected it is marked as not sent.
-- **No duplication:** messages are stored by `from|id`, and the server never stores a repeated `(sender, id)`.
-- **Instant sync:** after every (re)connect the client sends `sync` with `after: 0` and merges the result. `seq` is global, so one user's numbers have gaps, and a message can arrive after a higher `seq`; asking from 0 avoids skipping it.
-- **Reconnect:** back-off from 1 s to 8 s, plus an immediate retry when the phone returns to the page or regains network.
-- The sidebar shows the average ACK round-trip of the last 20 messages.
+**2. Scalability:** `py scripts/scalability.py --clients N`
 
-## Transport checks
+| Clients | Connect time (s) | Avg ACK + delivery (ms) | Throughput (msg/s) |
+|---|---|---|---|
+| 10 | | | |
+| 20 | | | |
 
-Start the server in one terminal, then run these from a second terminal at the project root:
+**3. Near vs far from the router:** tap **Test** on a phone (20 pings) next to the router, then far from it.
 
-```powershell
-py scripts/transport_checks.py
-py scripts/scalability.py --clients 10
-py scripts/scalability.py --clients 20
-py scripts/protocol_compare.py --messages 200
-```
+| Position | Avg RTT (ms) | Min (ms) | Max (ms) |
+|---|---|---|---|
+| Near | | | |
+| Far | | | |
 
-`protocol_compare.py` sends the same messages over JSON and over TXT1 and reports average ACK latency, average and p95 delivery latency, and average frame size for each protocol.
+**4. SQLite vs in-memory (additional feature):** run `$env:CHAT_STORAGE="memory"`, start the server, run `py scripts/protocol_compare.py --save results/memory.json`. Stop it, run `Remove-Item Env:CHAT_STORAGE`, restart and save `results/sqlite.json`. Check the dashboard's **Storage** line before each run. Use the JSON row of each file.
 
-`transport_checks.py` checks online direct delivery, ACKs, duplicate suppression, room membership and fan-out, offline direct and group sync, and continued service after one socket closes. `scalability.py` connects N clients concurrently, sends a message to each recipient, and reports connection time, average ACK-and-delivery latency, and delivery rate. Run it on localhost for a repeatable load check and again against the laptop's Wi-Fi address for network measurements. Record the client count and network conditions with each result.
-
-The wider project rubric also calls for testing all team phones together on the same Wi-Fi. If the phones cannot open the server page on university Wi-Fi (client isolation), use a laptop or phone hotspot.
-
-## Team responsibilities
-
-| Member | Responsibility |
-|---|---|
-| Habiba Abdou | Server and transport |
+| Storage | Avg ACK, JSON (ms) | Avg delivery, JSON (ms) | History after restart |
+|---|---|---|---|
+| In-memory | | | Lost |
+| SQLite | | | Kept |
