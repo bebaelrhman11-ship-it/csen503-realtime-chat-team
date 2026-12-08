@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CSEN 503 Server Metrics</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <style>
+    body { overflow-y: auto; }
+    .page { max-width: 960px; margin: 0 auto; padding: 1rem; }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 0.75rem; }
+    .tile { background: var(--panel); border-radius: 12px; padding: 0.9rem; }
+    .tile .label { color: var(--muted); font-size: 0.8rem; }
+    .tile .value { font-size: 1.6rem; font-weight: 650; margin-top: 0.2rem; font-variant-numeric: tabular-nums; }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); border-radius: 12px; overflow: hidden; }
+    th, td { padding: 0.55rem 0.8rem; text-align: right; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+    th:first-child, td:first-child { text-align: left; }
+    h2 { font-size: 1rem; margin: 1.4rem 0 0.6rem; }
+    .table-wrap { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <h1>Server metrics <span id="state" class="muted">loading…</span></h1>
+    <!-- Which storage mode is live: proves the SQLite vs in-memory comparison setup. -->
+    <p id="storage" class="muted"></p>
+    <div id="tiles" class="tiles"></div>
+
+    <h2>Application protocols: JSON vs TXT1</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Metric</th><th>JSON</th><th>TXT1</th></tr>
+        </thead>
+        <tbody id="protocols"></tbody>
+      </table>
+    </div>
+
+    <h2>Online users and rooms</h2>
+    <p id="online" class="muted"></p>
+    <p id="rooms" class="muted"></p>
+  </div>
+
+  <script>
+    // Polls the server's /stats endpoint once a second and redraws the numbers.
+    const TILES = [
+      ["Active connections", (s) => s.active_connections],
+      ["Messages / second (10 s)", (s) => s.messages_per_second_last_10s],
+      ["Frames / second (10 s)", (s) => s.frames_per_second_last_10s],
+      ["KB/s in (10 s)", (s) => s.kb_per_second_received_last_10s],
+      ["KB/s out (10 s)", (s) => s.kb_per_second_sent_last_10s],
+      ["Stored messages", (s) => s.stored_messages],
+      ["Avg processing (ms)", (s) => s.average_server_processing_ms],
+      ["Frames received", (s) => s.frames_received],
+      ["Frames sent", (s) => s.frames_sent],
+      ["KB received", (s) => s.bytes_received === undefined ? undefined : (s.bytes_received / 1024).toFixed(1)],
+      ["KB sent", (s) => s.bytes_sent === undefined ? undefined : (s.bytes_sent / 1024).toFixed(1)],
+      ["Uptime (s)", (s) => s.uptime_seconds],
+      ["Registered accounts", (s) => s.registered_users],
+    ];
+    const PROTOCOL_ROWS = [
+      ["Active connections", "active_connections"],
+      ["Frames received", "frames_received"],
+      ["Frames sent", "frames_sent"],
+      ["Avg bytes / frame received", "avg_bytes_per_frame_received"],
+      ["Avg bytes / frame sent", "avg_bytes_per_frame_sent"],
+      ["Avg decode time (µs)", "avg_decode_us"],
+      ["Avg encode time (µs)", "avg_encode_us"],
+    ];
+
+    // A missing field (e.g. an older server) shows a dash instead of breaking the page.
+    function cell(tag, text) {
+      const node = document.createElement(tag);
+      node.textContent = text ?? "–";
+      return node;
+    }
+
+    function safe(read, stats) {
+      try { return read(stats); } catch { return undefined; }
+    }
+
+    async function refresh() {
+      try {
+        const response = await fetch("/stats", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const stats = await response.json();
+        document.getElementById("state").textContent = "live";
+        document.getElementById("storage").textContent = `Storage: ${stats.storage ?? "unknown"}`;
+        document.getElementById("tiles").replaceChildren(...TILES.map(([label, read]) => {
+          const tile = document.createElement("div");
+          tile.className = "tile";
+          const labelNode = cell("div", label); labelNode.className = "label";
+          const valueNode = cell("div", safe(read, stats)); valueNode.className = "value";
+          tile.append(labelNode, valueNode);
+          return tile;
+        }));
+        const protocols = stats.protocols || {};
+        document.getElementById("protocols").replaceChildren(...PROTOCOL_ROWS.map(([label, key]) => {
+          const row = document.createElement("tr");
+          row.append(cell("td", label), cell("td", protocols.json?.[key]), cell("td", protocols.text?.[key]));
+          return row;
+        }));
+        document.getElementById("online").textContent =
+          `Online: ${(stats.online_users || []).join(", ") || "nobody"}`;
+        const rooms = Object.entries(stats.rooms || {}).map(([room, members]) => `#${room} (${members.length})`);
+        document.getElementById("rooms").textContent = `Rooms: ${rooms.join(", ") || "none"}`;
+      } catch {
+        document.getElementById("state").textContent = "server unreachable";
+      }
+    }
+    refresh();
+    setInterval(refresh, 1000);
+  </script>
+</body>
+</html>
