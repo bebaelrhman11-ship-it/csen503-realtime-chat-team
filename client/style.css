@@ -32,7 +32,7 @@ body {
     radial-gradient(ellipse at 92% 88%, rgba(20, 113, 91, .22), transparent 38%),
     #07111e;
 }
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 .hidden { display: none !important; }
 .muted { color: var(--muted); font-size: .85rem; }
 .error { color: var(--danger); min-height: 1.2em; font-size: .9rem; margin: 0; }
@@ -51,13 +51,13 @@ button.ghost { background: transparent; color: var(--accent); padding: .4rem .7r
   width: 40px; height: 40px; padding: 0; border-radius: 50%; display: grid;
   place-items: center; font-size: 1.05rem; backdrop-filter: blur(14px);
 }
-input, select {
+input, select, textarea {
   width: 100%; padding: .72rem .9rem; border: 1px solid var(--line);
   border-radius: 14px; background: rgba(5, 15, 27, .48); color: var(--text);
   outline: none; transition: border-color .16s, box-shadow .16s, background .16s;
 }
-input::placeholder { color: #91a0b3; }
-input:focus, select:focus {
+input::placeholder, textarea::placeholder { color: #91a0b3; }
+input:focus, select:focus, textarea:focus {
   border-color: rgba(22, 199, 132, .65);
   box-shadow: 0 0 0 3px rgba(22, 199, 132, .12);
   background: rgba(5, 15, 27, .72);
@@ -215,13 +215,14 @@ select option { background: #132238; color: white; }
 .msg .from { display: block; font-size: .72rem; font-weight: 750; margin-bottom: .1rem; color: hsl(var(--hue, 160) 75% 70%); }
 .msg .meta { display: block; text-align: right; font-size: .66rem; opacity: .72; margin-top: .15rem; }
 .composer {
-  display: flex; gap: .6rem; align-items: center; padding: .75rem .9rem;
+  display: flex; gap: .6rem; align-items: flex-end; padding: .75rem .9rem;
   background: rgba(16, 29, 46, .70); backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px); border-top: 1px solid var(--line);
   padding-bottom: max(.75rem, env(safe-area-inset-bottom));
 }
-.composer input {
-  border-radius: 999px; padding: .82rem 1.15rem; background: rgba(5, 15, 27, .48);
+.composer textarea {
+  border-radius: 22px; padding: .82rem 1.15rem; background: rgba(5, 15, 27, .48);
+  resize: none; min-height: 46px; max-height: 140px; line-height: 1.35; overflow-y: auto;
 }
 .send {
   flex: none; width: 46px; height: 46px; border-radius: 50%; padding: 0;

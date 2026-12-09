@@ -126,7 +126,9 @@ function connect() {
   state.socket = socket;
 
   socket.onmessage = (event) => {
-    if (socket === state.socket) handleRaw(event.data);
+    if (socket !== state.socket) return;
+    lastHeard = Date.now();
+    handleRaw(event.data);
   };
   socket.onclose = (event) => {
     if (socket !== state.socket) return;
@@ -145,6 +147,40 @@ function connect() {
     if (!state.stopped) scheduleReconnect();
   };
 }
+
+// ---------- heartbeat: notice a dead connection (e.g. airplane mode) ----------
+// A phone that loses its network often keeps a "open" socket that can no
+// longer carry anything. Every 3 s, if nothing came from the server for 4 s,
+// we ping; if still nothing after 9 s the socket is treated as dead, dropped,
+// and a new one is opened. The new socket syncs, so missed messages appear
+// by themselves once the phone is back online.
+const HEARTBEAT_IDLE_MS = 4000;
+const HEARTBEAT_DEAD_MS = 9000;
+let lastHeard = Date.now();
+let latencyTestRunning = false;
+
+function dropSocket() {
+  const socket = state.socket;
+  state.socket = null;
+  state.connected = false;
+  if (socket) {
+    socket.onmessage = socket.onclose = null;
+    try {
+      socket.close(1000, "no heartbeat");
+    } catch {
+      /* already closed */
+    }
+  }
+  setStatus("offline");
+  if (!state.stopped) scheduleReconnect();
+}
+
+setInterval(() => {
+  if (!state.connected || state.stopped) return;
+  const silent = Date.now() - lastHeard;
+  if (silent > HEARTBEAT_DEAD_MS) dropSocket();
+  else if (silent > HEARTBEAT_IDLE_MS && !latencyTestRunning) sendFrame({ type: "ping" });
+}, 3000);
 
 function scheduleReconnect() {
   clearTimeout(state.reconnectTimer);
@@ -192,6 +228,7 @@ function handleRaw(raw) {
   switch (frame.type) {
     case "connected":
       state.connected = true;
+      lastHeard = Date.now();
       state.reconnectDelay = 1000;
       state.rooms = new Set(frame.rooms || []);
       setStatus("online");
@@ -603,6 +640,7 @@ $("latency-test").addEventListener("click", async () => {
   const button = $("latency-test");
   if (button.disabled) return;
   button.disabled = true;
+  latencyTestRunning = true;
   const samples = [];
   try {
     for (let i = 0; i < 20; i += 1) {
@@ -615,6 +653,7 @@ $("latency-test").addEventListener("click", async () => {
   } catch (error) {
     toast(`Latency test stopped: ${error.message}`);
   } finally {
+    latencyTestRunning = false;
     button.disabled = false;
     button.textContent = "Test";
   }
@@ -643,10 +682,29 @@ Sounds.enabled = load("csen503:sound", true);
 
 $("composer").addEventListener("submit", (event) => {
   event.preventDefault();
-  const text = $("message-input").value;
+  const input = $("message-input");
+  const text = input.value; // sent exactly as typed: new lines, tabs, quotes, \n
   if (!text.trim() || !state.active) return;
   sendMessage(text);
-  $("message-input").value = "";
+  input.value = "";
+  fitComposer();
+});
+
+// The message box is a textarea so a message can have several lines.
+// With a keyboard, Enter sends and Shift+Enter adds a line; on a phone the
+// Enter key adds a line and the Send button sends.
+function fitComposer() {
+  const input = $("message-input");
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+}
+$("message-input").addEventListener("input", fitComposer);
+$("message-input").addEventListener("keydown", (event) => {
+  const keyboard = window.matchMedia("(pointer: fine)").matches;
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && keyboard) {
+    event.preventDefault();
+    $("composer").requestSubmit();
+  }
 });
 
 $("new-dm").addEventListener("submit", (event) => {
@@ -684,8 +742,22 @@ document.addEventListener("visibilitychange", () => {
   render();
   if (!state.connected && !state.stopped) connect();
 });
+// Network back (airplane mode off): reconnect, or, if the old socket still
+// looks open, sync now and let the heartbeat drop it if it is really dead.
 window.addEventListener("online", () => {
-  if (state.me && !state.connected && !state.stopped) connect();
+  if (!state.me || state.stopped) return;
+  state.reconnectDelay = 1000;
+  if (!state.connected) {
+    clearTimeout(state.reconnectTimer);
+    connect();
+  } else {
+    sendFrame({ type: "sync", after: 0 });
+    sendFrame({ type: "ping" });
+  }
+});
+// Network gone: drop the socket at once instead of waiting for the heartbeat.
+window.addEventListener("offline", () => {
+  if (state.me && state.connected) dropSocket();
 });
 setInterval(() => {
   if (state.connected) flushOutbox(false);
