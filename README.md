@@ -18,6 +18,13 @@ py -m venv .venv; .venv\Scripts\Activate.ps1; py -m pip install -r requirements.
 py -m server.main
 ```
 
+macOS / Linux:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+python3 -m server.main
+```
+
 - `py -m server.main` starts uvicorn with WebSocket pings every 5 s (5 s timeout), so a phone that drops off (airplane mode, closed tab) leaves the online count within about 10 s. The long form is `py -m uvicorn server.main:app --host 0.0.0.0 --port 8000 --ws-ping-interval 5 --ws-ping-timeout 5`.
 
 - The server prints the phone URL (`http://<laptop-ip>:8000/`) and the dashboard URL. `/stats` returns all metrics as JSON, `/health` the server status.
@@ -36,6 +43,7 @@ py -m server.main
 - **No loss:** the client keeps each message in an outbox (`localStorage`) and resends it with the same `id` every 3 s and after every reconnect, until the server's `ack`.
 - **No duplication:** messages are keyed by `(sender, id)`; a resend gets the original `ack` and is not stored or delivered again.
 - **Offline sync:** each message gets a global `seq`. After every (re)connect the client sends `sync` and gets its direct and room messages.
+- **Client heartbeat** (`client/app.js`): after 4 s with nothing from the server the phone sends `ping`; after 9 s it drops the socket, reconnects and sends `sync`.
 - **Closed sockets:** one send lock per socket; a failed send or disconnect removes only that socket.
 - `py scripts/transport_checks.py` tests delivery, ACKs, dedupe, rooms, offline sync and closing one socket.
 
@@ -88,7 +96,7 @@ Run each script from a second terminal. Localhost rows are the mean of 3 runs (r
 | 10 | 0.126 | 24.3 | 308 |
 | 20 | 0.176 | 54.6 | 315 |
 
-**3. Near vs far from the router:** from the laptop, `ping <phone-ip> -n 20` with the phone next to the router, then far from it.
+**3. Near vs far from the router (Wi-Fi round-trip time):** from the laptop, `ping <phone-ip> -n 20` with the phone next to the router, then far from it. This measures the network path the chat runs on, not the chat app itself.
 
 | Position (Wi-Fi) | Avg RTT (ms) | Min (ms) | Max (ms) |
 |---|---|---|---|
