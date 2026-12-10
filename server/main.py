@@ -328,3 +328,16 @@ async def chat_socket(websocket: WebSocket, username: str,
         if removed:
             print(f"[-] {username} disconnected ({len(clients)} online)")
             await broadcast_users()
+
+
+# Run with:  py -m server.main
+# WebSocket pings every 5 s with a 5 s timeout: a phone that vanishes (airplane
+# mode, battery) is noticed and removed from the online count within ~10 s.
+WS_PING_INTERVAL_S = 5
+WS_PING_TIMEOUT_S = 5
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("server.main:app", host="0.0.0.0", port=PORT,
+                ws_ping_interval=WS_PING_INTERVAL_S, ws_ping_timeout=WS_PING_TIMEOUT_S)
