@@ -341,6 +341,19 @@ function sendMessage(text) {
   flushOutbox(true);
 }
 
+// A message that failed (the server refused it MAX_ATTEMPTS times) goes back
+// into the outbox with the SAME id. If an earlier try did reach the server,
+// its (sender, id) check drops the repeat, so the message is never shown twice.
+function retryMessage(message) {
+  const frame = message.kind === "group"
+    ? { type: "group_chat", id: message.id, room: message.room, text: message.text }
+    : { type: "chat", id: message.id, to: message.to, text: message.text };
+  upsert(message, "pending");
+  state.outbox.set(message.id, { frame, lastSent: 0, attempts: 0 });
+  if (state.connected) state.sentAt.set(message.id, performance.now());
+  flushOutbox(true);
+}
+
 function splitConversation(conversation) {
   const at = conversation.indexOf(":");
   return [conversation.slice(0, at), conversation.slice(at + 1)];
@@ -543,8 +556,20 @@ function renderChat() {
 
     if (isRoom && !mine && !continued) item.append(el("span", "from", message.from));
     item.append(document.createTextNode(message.text));
-    const tick = { pending: " ⏱", sent: " ✓", received: "", failed: " ✗ not sent" }[message.status] ?? "";
+    const tick = { pending: " ⏱", sent: " ✓", received: "", failed: " ✗ not sent · tap to retry" }[message.status] ?? "";
     item.append(el("span", "meta", `${formatTime(message.ts)}${mine ? tick : ""}`));
+    if (mine && message.status === "failed") {
+      item.tabIndex = 0;
+      item.setAttribute("role", "button");
+      item.title = "Send again";
+      item.onclick = () => retryMessage(message);
+      item.onkeydown = (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          retryMessage(message);
+        }
+      };
+    }
     return item;
   }));
   // Jump to the newest message when a chat opens or when already at the bottom.
