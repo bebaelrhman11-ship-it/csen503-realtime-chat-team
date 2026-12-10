@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#5b5bf6">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>CSEN 503 Chat</title>
-  <link rel="stylesheet" href="/static/style.css?v=2">
+  <link rel="stylesheet" href="/static/style.css?v=3">
 </head>
 <body>
   <!-- Login: pick a username and the application protocol for this socket -->
@@ -85,6 +85,7 @@
         <button id="leave-room" class="ghost hidden" type="button">Leave</button>
       </header>
       <ol id="message-list" class="messages"></ol>
+      <button id="jump-new" class="jump-new hidden" type="button">↓ New messages</button>
       <form id="composer" class="composer">
         <textarea id="message-input" placeholder="Message" maxlength="2000" rows="1" autocomplete="off" disabled></textarea>
         <button type="submit" class="send" title="Send" disabled>
@@ -96,8 +97,8 @@
 
   <div id="toast" class="toast hidden" role="status"></div>
 
-  <script src="/static/protocols.js?v=2"></script>
-  <script src="/static/sounds.js?v=2"></script>
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/protocols.js?v=3"></script>
+  <script src="/static/sounds.js?v=3"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

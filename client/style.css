@@ -179,7 +179,7 @@ select option { background: #132238; color: white; }
 }
 
 /* Conversation pane */
-.chat { display: flex; flex-direction: column; min-width: 0; height: 100%; background: var(--chat-bg); }
+.chat { position: relative; display: flex; flex-direction: column; min-width: 0; height: 100%; background: var(--chat-bg); }
 .chat-head {
   background: rgba(18, 31, 49, .62); border-bottom: 1px solid var(--line);
   backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
@@ -195,6 +195,16 @@ select option { background: #132238; color: white; }
   scrollbar-width: thin; scrollbar-color: rgba(160,190,205,.25) transparent;
 }
 .messages .empty { margin: auto; text-align: center; color: #a3b4c3; font-size: .92rem; }
+.day-sep { align-self: center; margin: .7rem 0 .35rem; }
+.day-sep span {
+  display: block; padding: .22rem .7rem; border-radius: 999px; font-size: .7rem; font-weight: 650;
+  color: #c4d2df; background: rgba(16, 29, 46, .82); border: 1px solid var(--line);
+}
+.jump-new {
+  position: absolute; left: 50%; bottom: calc(76px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  z-index: 2; min-height: 36px; padding: .45rem 1rem; border-radius: 999px; font-size: .82rem;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .35); animation: rise .2s ease-out;
+}
 .msg {
   max-width: min(78%, 580px); padding: .62rem .9rem .45rem; border-radius: 19px;
   background: rgba(36, 51, 70, .88); border: 1px solid rgba(225,242,255,.07);

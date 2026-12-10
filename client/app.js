@@ -395,6 +395,22 @@ function formatTime(ts) {
   return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+// "Today", "Yesterday", "8 Dec" (or "8 Dec 2025" for another year).
+function dayLabel(ts) {
+  const date = new Date(ts * 1000);
+  const today = new Date();
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+  const options = { day: "numeric", month: "short" };
+  if (date.getFullYear() !== today.getFullYear()) options.year = "numeric";
+  return date.toLocaleDateString([], options);
+}
+
+function sameDay(a, b) {
+  return new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
+}
+
 function conversationLabel(conversation) {
   const [kind, target] = splitConversation(conversation);
   return kind === "room" ? `# ${target}` : target;
@@ -495,6 +511,7 @@ function renderSidebar() {
 const BUBBLE_MS = 300;
 const firstSeen = new Map(); // message key -> performance.now() when first drawn
 let lastRenderedConversation = null;
+let lastRenderedNewest = null; // key of the newest message in the last render
 
 function renderChat() {
   const conversation = state.active;
@@ -507,6 +524,7 @@ function renderChat() {
     chatAvatar.classList.add("hidden");
     $("leave-room").classList.add("hidden");
     $("message-list").replaceChildren();
+    $("jump-new").classList.add("hidden");
     input.disabled = sendButton.disabled = true;
     return;
   }
@@ -538,17 +556,20 @@ function renderChat() {
 
   if (!messages.length) {
     list.replaceChildren(el("li", "empty", "No messages yet. Say hi 👋"));
+    $("jump-new").classList.add("hidden");
+    lastRenderedNewest = null;
     return;
   }
 
-  list.replaceChildren(...messages.map((message, index) => {
+  list.replaceChildren(...messages.flatMap((message, index) => {
     const key = messageKey(message);
     if (!firstSeen.has(key)) firstSeen.set(key, animate ? now : -Infinity);
     const age = now - firstSeen.get(key);
 
     const mine = message.from === state.me;
     const previous = messages[index - 1];
-    const continued = previous && previous.from === message.from && message.ts - previous.ts < 300;
+    const newDay = !previous || !sameDay(previous.ts, message.ts);
+    const continued = !newDay && previous.from === message.from && message.ts - previous.ts < 300;
     const item = el("li", ["msg", mine && "mine", continued && "cont",
       message.status === "failed" && "failed", age < BUBBLE_MS && "fresh"].filter(Boolean).join(" "));
     if (age < BUBBLE_MS) item.style.animationDelay = `-${Math.round(age)}ms`;
@@ -570,11 +591,40 @@ function renderChat() {
         }
       };
     }
-    return item;
+    if (!newDay) return [item];
+    const separator = el("li", "day-sep");
+    separator.append(el("span", "", dayLabel(message.ts)));
+    return [separator, item];
   }));
-  // Jump to the newest message when a chat opens or when already at the bottom.
-  if (nearBottom || !animate) list.scrollTop = list.scrollHeight;
+
+  // Jump to the newest message when a chat opens, when already at the bottom,
+  // or when I just sent one. If I scrolled up to read older messages, a new
+  // incoming message shows the "New messages" button instead of jumping.
+  const newest = messages.at(-1);
+  const newestKey = messageKey(newest);
+  const arrived = animate && lastRenderedNewest !== null && newestKey !== lastRenderedNewest;
+  lastRenderedNewest = newestKey;
+  if (nearBottom || !animate || (arrived && newest.from === state.me)) {
+    list.scrollTop = list.scrollHeight;
+    $("jump-new").classList.add("hidden");
+  } else if (arrived) {
+    $("jump-new").classList.remove("hidden");
+  }
 }
+
+// An instant jump: every incoming frame (even a heartbeat pong) rebuilds the
+// list, which would cut a smooth scroll short halfway.
+function scrollToNewest() {
+  const list = $("message-list");
+  list.scrollTop = list.scrollHeight;
+  $("jump-new").classList.add("hidden");
+}
+
+$("jump-new").addEventListener("click", scrollToNewest);
+$("message-list").addEventListener("scroll", () => {
+  const list = $("message-list");
+  if (list.scrollHeight - list.scrollTop - list.clientHeight < 80) $("jump-new").classList.add("hidden");
+}, { passive: true });
 
 let toastTimer = null;
 function toast(text) {
