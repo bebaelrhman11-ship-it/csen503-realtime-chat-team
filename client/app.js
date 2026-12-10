@@ -11,6 +11,8 @@
 //   It asks for after=0 and de-duplicates locally: seq is global, so a gap in
 //   one user's seq numbers is normal and "after=last seq" could skip a message
 //   that was delivered out of order.
+// - Heartbeat: a socket that went quiet is probed with a ping and dropped if
+//   the server stays silent, so a dead phone connection is noticed in ~9 s.
 
 const LABEL = /^[\p{L}\p{N}_.-]+$/u; // same character rule as the server
 const RESEND_AFTER_MS = 3000;
@@ -27,6 +29,8 @@ const state = {
   stopped: false,
   reconnectDelay: 1000,
   reconnectTimer: null,
+  lastHeard: 0,        // Date.now() of the last frame from the server
+  latencyTestRunning: false,
   messages: new Map(), // "from|id" -> message
   outbox: new Map(),   // id -> { frame, lastSent, attempts }
   sentAt: new Map(),   // id -> performance.now() when first sent (ACK latency)
@@ -127,7 +131,7 @@ function connect() {
 
   socket.onmessage = (event) => {
     if (socket !== state.socket) return;
-    lastHeard = Date.now();
+    state.lastHeard = Date.now();
     handleRaw(event.data);
   };
   socket.onclose = (event) => {
@@ -156,8 +160,13 @@ function connect() {
 // by themselves once the phone is back online.
 const HEARTBEAT_IDLE_MS = 4000;
 const HEARTBEAT_DEAD_MS = 9000;
-let lastHeard = Date.now();
-let latencyTestRunning = false;
+const HEARTBEAT_CHECK_MS = 3000;
+
+// The latency test counts every pong as one of its samples, so the heartbeat
+// stays quiet while the test runs (the test's own pings keep the socket busy).
+function heartbeatPing() {
+  if (!state.latencyTestRunning) sendFrame({ type: "ping" });
+}
 
 function dropSocket() {
   const socket = state.socket;
@@ -177,10 +186,10 @@ function dropSocket() {
 
 setInterval(() => {
   if (!state.connected || state.stopped) return;
-  const silent = Date.now() - lastHeard;
+  const silent = Date.now() - state.lastHeard;
   if (silent > HEARTBEAT_DEAD_MS) dropSocket();
-  else if (silent > HEARTBEAT_IDLE_MS && !latencyTestRunning) sendFrame({ type: "ping" });
-}, 3000);
+  else if (silent > HEARTBEAT_IDLE_MS) heartbeatPing();
+}, HEARTBEAT_CHECK_MS);
 
 function scheduleReconnect() {
   clearTimeout(state.reconnectTimer);
@@ -228,7 +237,7 @@ function handleRaw(raw) {
   switch (frame.type) {
     case "connected":
       state.connected = true;
-      lastHeard = Date.now();
+      state.lastHeard = Date.now();
       state.reconnectDelay = 1000;
       state.rooms = new Set(frame.rooms || []);
       setStatus("online");
@@ -640,7 +649,7 @@ $("latency-test").addEventListener("click", async () => {
   const button = $("latency-test");
   if (button.disabled) return;
   button.disabled = true;
-  latencyTestRunning = true;
+  state.latencyTestRunning = true;
   const samples = [];
   try {
     for (let i = 0; i < 20; i += 1) {
@@ -653,7 +662,7 @@ $("latency-test").addEventListener("click", async () => {
   } catch (error) {
     toast(`Latency test stopped: ${error.message}`);
   } finally {
-    latencyTestRunning = false;
+    state.latencyTestRunning = false;
     button.disabled = false;
     button.textContent = "Test";
   }
@@ -752,7 +761,7 @@ window.addEventListener("online", () => {
     connect();
   } else {
     sendFrame({ type: "sync", after: 0 });
-    sendFrame({ type: "ping" });
+    heartbeatPing();
   }
 });
 // Network gone: drop the socket at once instead of waiting for the heartbeat.
