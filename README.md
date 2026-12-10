@@ -15,8 +15,10 @@ A Python server (FastAPI, WebSocket over TCP) on a laptop, and a mobile web clie
 
 ```powershell
 py -m venv .venv; .venv\Scripts\Activate.ps1; py -m pip install -r requirements.txt
-py -m uvicorn server.main:app --host 0.0.0.0 --port 8000
+py -m server.main
 ```
+
+- `py -m server.main` starts uvicorn with WebSocket pings every 5 s (5 s timeout), so a phone that drops off (airplane mode, closed tab) leaves the online count within about 10 s. The long form is `py -m uvicorn server.main:app --host 0.0.0.0 --port 8000 --ws-ping-interval 5 --ws-ping-timeout 5`.
 
 - The server prints the phone URL (`http://<laptop-ip>:8000/`) and the dashboard URL. `/stats` returns all metrics as JSON, `/health` the server status.
 
