@@ -39,6 +39,7 @@ const state = {
   rooms: new Set(),
   active: null,        // "dm:<user>" or "room:<room>"
   unread: new Map(),
+  drafts: new Map(),   // conversation -> unsent text typed there
 };
 
 const $ = (id) => document.getElementById(id);
@@ -72,6 +73,7 @@ function persist() {
   saveTimer = setTimeout(() => {
     save(storageKey("messages"), [...state.messages.values()].slice(-2000));
     save(storageKey("outbox"), [...state.outbox.values()].map((entry) => entry.frame));
+    save(storageKey("drafts"), [...state.drafts]);
   }, 200);
 }
 
@@ -344,12 +346,27 @@ function splitConversation(conversation) {
   return [conversation.slice(0, at), conversation.slice(at + 1)];
 }
 
+// Each chat keeps its own unsent text, so what was typed for one person is
+// never sent to the next chat that gets opened.
+function setDraft(conversation, text) {
+  if (!conversation) return;
+  if (text.trim()) state.drafts.set(conversation, text);
+  else state.drafts.delete(conversation);
+  persist();
+}
+
 function openConversation(conversation) {
+  const input = $("message-input");
+  if (conversation !== state.active) {
+    setDraft(state.active, input.value);
+    input.value = state.drafts.get(conversation) || "";
+  }
   state.active = conversation;
   state.unread.delete(conversation);
   $("app-view").classList.add("chat-open");
   render();
-  $("message-input").focus();
+  fitComposer();
+  input.focus();
 }
 
 // ---------- rendering ----------
@@ -424,7 +441,9 @@ function renderSidebar() {
   for (const room of state.rooms) {
     if (!latest.has(`room:${room}`)) latest.set(`room:${room}`, null);
   }
-  if (state.active && !latest.has(state.active)) latest.set(state.active, null);
+  for (const conversation of [state.active, ...state.drafts.keys()]) {
+    if (conversation && !latest.has(conversation)) latest.set(conversation, null);
+  }
 
   const query = ($("chat-search")?.value || "").trim().toLowerCase();
   const items = [...latest.entries()]
@@ -443,10 +462,13 @@ function renderSidebar() {
       top.append(el("strong", "", conversationLabel(conversation)));
       if (message) top.append(el("time", "", formatTime(message.ts)));
       const text = el("div", "conv-text");
+      const draft = conversation !== state.active && state.drafts.get(conversation);
       const preview = message
         ? `${message.from === state.me ? "You: " : kind === "room" ? `${message.from}: ` : ""}${message.text}`
         : "No messages yet";
-      text.append(top, el("span", "preview", preview));
+      const previewNode = el("span", "preview", draft || preview);
+      if (draft) previewNode.prepend(el("span", "draft-label", "Draft: "));
+      text.append(top, previewNode);
       item.append(avatar(target, { room: kind === "room", online: kind === "dm" && state.online.includes(target) }), text);
       if (unread) item.append(el("span", "unread", String(unread)));
       item.onclick = () => openConversation(conversation);
@@ -552,6 +574,7 @@ function start(username, protocol, token = null) {
   state.messages = new Map(load(storageKey("messages"), []).map((m) => [messageKey(m), m]));
   state.outbox = new Map(load(storageKey("outbox"), [])
     .map((frame) => [frame.id, { frame, lastSent: 0, attempts: 0 }]));
+  state.drafts = new Map(load(storageKey("drafts"), []));
 
   save("csen503:last", { username, protocol, token, active: true });
   $("me-name").textContent = username;
@@ -696,6 +719,7 @@ $("composer").addEventListener("submit", (event) => {
   if (!text.trim() || !state.active) return;
   sendMessage(text);
   input.value = "";
+  setDraft(state.active, "");
   fitComposer();
 });
 
@@ -707,7 +731,10 @@ function fitComposer() {
   input.style.height = "auto";
   input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
 }
-$("message-input").addEventListener("input", fitComposer);
+$("message-input").addEventListener("input", () => {
+  fitComposer();
+  setDraft(state.active, $("message-input").value);
+});
 $("message-input").addEventListener("keydown", (event) => {
   const keyboard = window.matchMedia("(pointer: fine)").matches;
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing && keyboard) {

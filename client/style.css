@@ -171,6 +171,7 @@ select option { background: #132238; color: white; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .conversations li.has-unread .preview { color: #dce9e9; font-weight: 650; }
+.preview .draft-label { color: var(--danger); font-weight: 650; }
 .unread {
   background: linear-gradient(135deg, #20d890, #0ba978); color: #04291d;
   border-radius: 999px; min-width: 1.4rem; text-align: center; font-size: .7rem;
