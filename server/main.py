@@ -339,5 +339,7 @@ WS_PING_TIMEOUT_S = 5
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("server.main:app", host="0.0.0.0", port=PORT,
+    # Pass the already-imported app object so `py -m server.main` does not
+    # import this module a second time under the name `server.main`.
+    uvicorn.run(app, host="0.0.0.0", port=PORT,
                 ws_ping_interval=WS_PING_INTERVAL_S, ws_ping_timeout=WS_PING_TIMEOUT_S)
