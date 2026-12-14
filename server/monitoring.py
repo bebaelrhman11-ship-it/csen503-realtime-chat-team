@@ -15,6 +15,7 @@ TXT1 comparison. Rates are averaged over the last RATE_WINDOW_S seconds.
 
 from __future__ import annotations
 
+import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -119,7 +120,9 @@ def protocol_summary(name: str, connections: int) -> dict[str, Any]:
 @router.get("/stats")
 async def get_stats() -> dict[str, Any]:
     """All live metrics as JSON (the dashboard and the test scripts read this)."""
-    from . import main as chat  # imported here because main imports this module
+    # The running server module: "server.main" under uvicorn, "__main__" with
+    # `py -m server.main`. Importing it again would give a second, empty copy.
+    chat = sys.modules.get("server.main") or sys.modules["__main__"]
 
     now = time.monotonic()
     _trim(now)
